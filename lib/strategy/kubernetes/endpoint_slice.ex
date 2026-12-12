@@ -35,8 +35,10 @@ defmodule Cluster.Strategy.Kubernetes.EndpointSlice do
     query = URI.encode_query(params, :rfc3986)
 
     case :httpc.request(:get, {~c"#{url}?#{query}", headers}, http_options, request_options) do
-      {:ok, {{_version, 200, _status}, _headers, body}} ->
-        decode_page(body)
+      {:ok, {{_version, 200, _status}, resp_headers, body}} ->
+        with {:ok, body} <- Cluster.Strategy.Kubernetes.maybe_gunzip(resp_headers, body) do
+          decode_page(body)
+        end
 
       {:ok, {{_version, code, _status}, _headers, _body}} ->
         {:error, {:http_status, code}}
@@ -76,22 +78,7 @@ defmodule Cluster.Strategy.Kubernetes.EndpointSlice do
          metadata when is_map(metadata) <- Map.get(slice, "metadata", %{}),
          namespace when is_binary(namespace) and namespace != "" <-
            metadata["namespace"] || namespace,
-         true <- Enum.all?(endpoints || [], &valid_endpoint?/1) do
-      nodes =
-        Enum.flat_map(endpoints || [], fn endpoint ->
-          conditions = endpoint["conditions"] || %{}
-
-          if conditions["ready"] == false or conditions["terminating"] == true do
-            []
-          else
-            endpoint["addresses"]
-            |> Enum.filter(&valid_address?(&1, family))
-            |> Enum.map(fn address ->
-              %{ip: address, namespace: namespace, hostname: endpoint["hostname"]}
-            end)
-          end
-        end)
-
+         {:ok, nodes} <- extract_endpoints(endpoints || [], family, namespace) do
       {:ok, nodes}
     else
       _ -> {:error, :invalid_endpoint_slice}
@@ -103,6 +90,38 @@ defmodule Cluster.Strategy.Kubernetes.EndpointSlice do
        do: {:ok, []}
 
   defp normalize_slice(_, _namespace), do: {:error, :invalid_endpoint_slice}
+
+  # Single-pass validation and extraction for endpoints within a slice.
+  defp extract_endpoints(endpoints, family, namespace) do
+    Enum.reduce_while(endpoints, {:ok, []}, fn endpoint, {:ok, acc} ->
+      if valid_endpoint?(endpoint) do
+        conditions = endpoint["conditions"] || %{}
+
+        if conditions["ready"] == false or conditions["terminating"] == true do
+          {:cont, {:ok, acc}}
+        else
+          hostname = endpoint["hostname"]
+
+          acc =
+            Enum.reduce(endpoint["addresses"], acc, fn address, inner_acc ->
+              if valid_address?(address, family) do
+                [%{ip: address, namespace: namespace, hostname: hostname} | inner_acc]
+              else
+                inner_acc
+              end
+            end)
+
+          {:cont, {:ok, acc}}
+        end
+      else
+        {:halt, {:error, :invalid_endpoint_slice}}
+      end
+    end)
+    |> case do
+      {:ok, nodes} -> {:ok, Enum.reverse(nodes)}
+      error -> error
+    end
+  end
 
   defp valid_endpoint?(%{"addresses" => addresses} = endpoint) when is_list(addresses) do
     case endpoint["conditions"] do

@@ -183,6 +183,8 @@ defmodule Cluster.Strategy.Kubernetes.DNSSRV do
 
   alias Cluster.Strategy.State
 
+  @timer_key {__MODULE__, :poll_timer}
+
   @impl true
   def start_link(args), do: GenServer.start_link(__MODULE__, args)
 
@@ -191,8 +193,17 @@ defmodule Cluster.Strategy.Kubernetes.DNSSRV do
     init([%State{state | :meta => MapSet.new()}])
   end
 
-  def init([%State{} = state]) do
-    {:ok, load(state), 0}
+  def init([%State{config: config} = state]) do
+    if Keyword.get(config, :async_init, false) do
+      {:ok, state, {:continue, :load}}
+    else
+      {:ok, load(state)}
+    end
+  end
+
+  @impl true
+  def handle_continue(:load, state) do
+    {:noreply, load(state)}
   end
 
   @impl true
@@ -209,24 +220,34 @@ defmodule Cluster.Strategy.Kubernetes.DNSSRV do
   end
 
   defp load(%State{topology: topology, meta: meta} = state) do
-    new_nodelist = MapSet.new(get_nodes(state))
-    removed = MapSet.difference(meta, new_nodelist)
-
     new_nodelist =
-      case Cluster.Strategy.disconnect_nodes(
-             topology,
-             state.disconnect,
-             state.list_nodes,
-             MapSet.to_list(removed)
-           ) do
-        :ok ->
-          new_nodelist
+      case get_nodes(state) do
+        {:ok, nodes} ->
+          new_nodelist = MapSet.new(nodes)
+          removed = MapSet.difference(meta, new_nodelist)
 
-        {:error, bad_nodes} ->
-          # Add back the nodes which should have been removed, but which couldn't be for some reason
-          Enum.reduce(bad_nodes, new_nodelist, fn {n, _}, acc ->
-            MapSet.put(acc, n)
-          end)
+          if MapSet.size(removed) == 0 do
+            new_nodelist
+          else
+            case Cluster.Strategy.disconnect_nodes(
+                   topology,
+                   state.disconnect,
+                   state.list_nodes,
+                   removed
+                 ) do
+              :ok ->
+                new_nodelist
+
+              {:error, bad_nodes} ->
+                # Add back the nodes which should have been removed, but which couldn't be for some reason
+                Enum.reduce(bad_nodes, new_nodelist, fn {n, _}, acc ->
+                  MapSet.put(acc, n)
+                end)
+            end
+          end
+
+        :error ->
+          meta
       end
 
     new_nodelist =
@@ -234,7 +255,7 @@ defmodule Cluster.Strategy.Kubernetes.DNSSRV do
              topology,
              state.connect,
              state.list_nodes,
-             MapSet.to_list(new_nodelist)
+             new_nodelist
            ) do
         :ok ->
           new_nodelist
@@ -246,58 +267,68 @@ defmodule Cluster.Strategy.Kubernetes.DNSSRV do
           end)
       end
 
-    Process.send_after(
-      self(),
-      :load,
-      polling_interval(state)
-    )
+    interval = Cluster.Strategy.jittered_interval(polling_interval(state), state.config)
+    Cluster.Strategy.reschedule_timer(@timer_key, :load, interval)
 
     %State{state | :meta => new_nodelist}
   end
 
-  @spec get_nodes(State.t()) :: [atom()]
+  @spec get_nodes(State.t()) :: {:ok, [atom()]} | :error
   defp get_nodes(%State{topology: topology, config: config}) do
-    app_name = Keyword.fetch!(config, :application_name)
-    service = Keyword.fetch!(config, :service)
-    namespace = Keyword.fetch!(config, :namespace)
-
-    service_k8s_path =
-      "#{service}.#{namespace}.svc.#{System.get_env("CLUSTER_DOMAIN", "cluster.local.")}"
-
+    app_name = Keyword.get(config, :application_name)
+    service = Keyword.get(config, :service)
+    namespace = Keyword.get(config, :namespace)
     resolver = Keyword.get(config, :resolver, &:inet_res.getbyname(&1, :srv))
 
     cond do
-      app_name != nil and service != nil ->
+      app_name != nil and service != nil and namespace != nil ->
+        cluster_domain =
+          case System.get_env("CLUSTER_DOMAIN") do
+            domain when is_binary(domain) and domain != "" ->
+              if String.ends_with?(domain, "."), do: domain, else: domain <> "."
+
+            _ ->
+              "cluster.local."
+          end
+
+        service_k8s_path = "#{service}.#{namespace}.svc.#{cluster_domain}"
         headless_service = to_charlist(service_k8s_path)
 
         case resolver.(headless_service) do
           {:ok, {:hostent, _, _, :srv, _count, addresses}} ->
-            parse_response(addresses, app_name)
+            {:ok, parse_response(addresses, app_name)}
 
           {:error, reason} ->
-            error(
-              topology,
+            error(topology, fn ->
               "#{inspect(headless_service)} : lookup against #{service} failed: #{inspect(reason)}"
-            )
+            end)
 
-            []
+            :error
         end
 
       app_name == nil ->
         warn(
           topology,
-          "kubernetes.DNS strategy is selected, but :application_name is not configured!"
+          "kubernetes.DNSSRV strategy is selected, but :application_name is not configured!"
         )
 
-        []
+        {:ok, []}
 
       service == nil ->
-        warn(topology, "kubernetes strategy is selected, but :service is not configured!")
-        []
+        warn(topology, "kubernetes.DNSSRV strategy is selected, but :service is not configured!")
+        {:ok, []}
+
+      namespace == nil ->
+        warn(
+          topology,
+          "kubernetes.DNSSRV strategy is selected, but :namespace is not configured!"
+        )
+
+        {:ok, []}
 
       :else ->
-        warn(topology, "kubernetes strategy is selected, but is not configured!")
-        []
+        warn(topology, "kubernetes.DNSSRV strategy is selected, but is not configured!")
+        {:ok, []}
     end
   end
 
@@ -306,9 +337,16 @@ defmodule Cluster.Strategy.Kubernetes.DNSSRV do
   end
 
   defp parse_response(addresses, app_name) do
-    addresses
-    |> Enum.map(&:erlang.list_to_binary(elem(&1, 3)))
-    |> Enum.map(&"#{app_name}@#{&1}")
-    |> Enum.map(&String.to_atom(&1))
+    Enum.reduce(addresses, [], fn entry, acc ->
+      target = :erlang.list_to_binary(elem(entry, 3))
+      name = "#{app_name}@#{target}"
+
+      if Cluster.Strategy.valid_node_name?(name) do
+        [String.to_atom(name) | acc]
+      else
+        acc
+      end
+    end)
+    |> Enum.reverse()
   end
 end

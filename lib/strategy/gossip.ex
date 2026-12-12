@@ -90,19 +90,31 @@ defmodule Cluster.Strategy.Gossip do
   alias Cluster.Strategy.State
 
   @default_max_new_node_names 10_000
-  @max_atom_characters 255
+  @default_heartbeat_interval 5_000
+  @default_max_connecting 100
+  @timer_key {__MODULE__, :heartbeat_timer}
+  @connecting_key {__MODULE__, :connecting}
+  @connected_key {__MODULE__, :connected}
+  @self_node_key {__MODULE__, :self_node}
+  @pkcs7_pads List.to_tuple(for n <- 1..16, do: :binary.copy(<<n>>, n))
 
   def start_link(args) do
     GenServer.start_link(__MODULE__, args)
   end
 
   @impl true
-  def init([%State{config: config} = state]) do
+  def init([%State{config: config, list_nodes: list_nodes} = state]) do
     max_new_node_names = max_new_node_names!(config)
+    active = socket_active!(config)
+    _ = positive_integer!(config, :heartbeat_interval, @default_heartbeat_interval)
+    _ = positive_integer!(config, :max_connecting, @default_max_connecting)
 
-    case Socket.open(config, true) do
+    case Socket.open(config, active) do
       {:ok, socket, multicast_addr, port} ->
         secret = Keyword.get(config, :secret, nil)
+        if is_binary(secret), do: cache_key(secret)
+        init_connected_tracking(list_nodes)
+        cache_self_name(list_nodes)
         meta = {multicast_addr, port, socket, secret, max_new_node_names}
         state = %State{state | :meta => meta}
         {:ok, state, {:continue, nil}}
@@ -123,6 +135,31 @@ defmodule Cluster.Strategy.Gossip do
     end
   end
 
+  defp positive_integer!(config, key, default) do
+    case Keyword.get(config, key, default) do
+      value when is_integer(value) and value > 0 ->
+        value
+
+      other ->
+        raise ArgumentError,
+              "expected #{inspect(key)} to be a positive integer, got: #{inspect(other)}"
+    end
+  end
+
+  defp socket_active!(config) do
+    case Keyword.get(config, :socket_active, true) do
+      active when active in [true, :once] ->
+        active
+
+      active when is_integer(active) and active > 0 ->
+        active
+
+      other ->
+        raise ArgumentError,
+              "expected :socket_active to be true, :once, or a positive integer, got: #{inspect(other)}"
+    end
+  end
+
   # Send stuttered heartbeats
   @impl true
   def handle_continue(_, state), do: handle_info(:heartbeat, state)
@@ -130,40 +167,55 @@ defmodule Cluster.Strategy.Gossip do
   @impl true
   def handle_info(:heartbeat, %State{meta: {multicast_addr, port, socket, _, _}} = state) do
     debug(state.topology, "heartbeat")
-    :gen_udp.send(socket, multicast_addr, port, heartbeat(node(), state))
-    Process.send_after(self(), :heartbeat, :rand.uniform(5_000))
+    cache_self_name(state.list_nodes)
+
+    case :gen_udp.send(socket, multicast_addr, port, heartbeat(node(), state)) do
+      :ok ->
+        :ok
+
+      {:error, reason} ->
+        warn(state.topology, fn -> "UDP heartbeat send failed: #{inspect(reason)}" end)
+    end
+
+    interval = heartbeat_interval(state.config)
+    Cluster.Strategy.reschedule_timer(@timer_key, :heartbeat, :rand.uniform(interval))
     {:noreply, state}
   end
 
   # Handle received heartbeats
   def handle_info(
-        {:udp, _socket, _ip, _port, <<"heartbeat::", _::binary>> = packet},
+        {:udp, socket, _ip, _port, <<"heartbeat::", _::binary>> = packet},
         %State{meta: {_, _, _, secret, _}} = state
       )
       when is_nil(secret) do
-    {:noreply, handle_heartbeat(state, packet)}
+    state = handle_heartbeat(state, packet)
+    maybe_rearm_once(socket, state)
   end
 
   def handle_info(
-        {:udp, _socket, _ip, _port, <<iv::binary-size(16)>> <> ciphertext},
+        {:udp, socket, _ip, _port, <<iv::binary-size(16)>> <> ciphertext},
         %State{meta: {_, _, _, secret, _}} = state
       )
       when is_binary(secret) do
-    case decrypt(state, ciphertext, secret, iv) do
-      {:ok, plaintext} ->
-        {:noreply, handle_heartbeat(state, plaintext)}
+    state =
+      case decrypt(state, ciphertext, secret, iv) do
+        {:ok, plaintext} -> handle_heartbeat(state, plaintext)
+        _ -> state
+      end
 
-      _ ->
-        {:noreply, state}
-    end
+    maybe_rearm_once(socket, state)
   end
 
-  def handle_info({:udp, _socket, _ip, _port, _}, state) do
-    {:noreply, state}
+  def handle_info({:udp, socket, _ip, _port, _}, state) do
+    maybe_rearm_once(socket, state)
+  end
+
+  def handle_info({:udp_passive, socket}, %State{meta: {_, _, socket, _, _}} = state) do
+    resume_socket(socket, state)
   end
 
   def handle_info({:udp_error, socket, reason}, %State{meta: {_, _, socket, _, _}} = state) do
-    warn(state.topology, "UDP receive error: #{inspect(reason)}")
+    warn(state.topology, fn -> "UDP receive error: #{inspect(reason)}" end)
     resume_socket(socket, state)
   end
 
@@ -171,10 +223,50 @@ defmodule Cluster.Strategy.Gossip do
     resume_socket(socket, state)
   end
 
-  defp resume_socket(socket, state) do
+  def handle_info({:nodeup, node}, state) do
+    case Process.get(@connected_key) do
+      %MapSet{} = connected -> Process.put(@connected_key, MapSet.put(connected, node))
+      _ -> :ok
+    end
+
+    {:noreply, state}
+  end
+
+  def handle_info({:nodedown, node}, state) do
+    case Process.get(@connected_key) do
+      %MapSet{} = connected -> Process.put(@connected_key, MapSet.delete(connected, node))
+      _ -> :ok
+    end
+
+    {:noreply, state}
+  end
+
+  def handle_info({:DOWN, ref, :process, _pid, _reason}, state) do
+    clear_connecting_ref(ref)
+    {:noreply, state}
+  end
+
+  def handle_info(_message, state) do
+    {:noreply, state}
+  end
+
+  defp maybe_rearm_once(socket, %State{config: config, meta: {_, _, own_socket, _, _}} = state)
+       when not is_nil(socket) and socket == own_socket do
+    if Keyword.get(config || [], :socket_active, true) == :once do
+      resume_socket(socket, state)
+    else
+      {:noreply, state}
+    end
+  end
+
+  defp maybe_rearm_once(_socket, state), do: {:noreply, state}
+
+  defp resume_socket(socket, %State{config: config} = state) do
     # The socket backend can report udp_closed after a receive error while the
     # socket is still usable, but passive. The inet backend may remain active.
-    case :inet.setopts(socket, active: true) do
+    active = Keyword.get(config || [], :socket_active, true)
+
+    case :inet.setopts(socket, active: active) do
       :ok -> {:noreply, state}
       {:error, reason} -> {:stop, {:udp_rearm_failed, reason}, state}
     end
@@ -193,8 +285,8 @@ defmodule Cluster.Strategy.Gossip do
   end
 
   defp heartbeat(node_name, %State{meta: {_, _, _, secret, _}} = state) when is_binary(secret) do
-    message = "heartbeat::" <> :erlang.term_to_binary(%{node: node_name})
-    {:ok, iv, msg} = encrypt(state, message, secret)
+    payload = :erlang.term_to_binary(%{node: node_name})
+    {:ok, iv, msg} = encrypt(state, ["heartbeat::", payload], 11 + byte_size(payload), secret)
 
     [iv, msg]
   end
@@ -206,10 +298,14 @@ defmodule Cluster.Strategy.Gossip do
   @spec handle_heartbeat(State.t(), binary) :: State.t()
   defp handle_heartbeat(%State{} = state, <<"heartbeat::", rest::binary>>) do
     with {:ok, name} <- decode_heartbeat(rest),
-         false <- name == Atom.to_string(node()),
+         false <- name == self_name(state.list_nodes),
          {:ok, n, state} <- node_name_to_atom(state, name) do
-      debug(state.topology, "received heartbeat from #{n}")
-      Cluster.Strategy.connect_nodes(state.topology, state.connect, state.list_nodes, [n])
+      debug(state.topology, fn -> "received heartbeat from #{n}" end)
+
+      unless already_connected?(n) do
+        connect_async(state, n)
+      end
+
       state
     else
       _ -> state
@@ -218,6 +314,132 @@ defmodule Cluster.Strategy.Gossip do
 
   defp handle_heartbeat(state, _packet) do
     state
+  end
+
+  defp init_connected_tracking({:erlang, :nodes, [:connected]}) do
+    :net_kernel.monitor_nodes(true)
+    Process.put(@connected_key, MapSet.new(:erlang.nodes(:connected)))
+  end
+
+  defp init_connected_tracking(_), do: :ok
+
+  defp already_connected?(node) do
+    case Process.get(@connected_key) do
+      %MapSet{} = connected -> MapSet.member?(connected, node)
+      _ -> false
+    end
+  end
+
+  defp connect_async(
+         %State{topology: topology, connect: connect, list_nodes: list_nodes, config: config},
+         n
+       ) do
+    max_connecting = Keyword.get(config || [], :max_connecting, @default_max_connecting)
+    {by_node, by_ref} = connecting_state()
+
+    already_in_flight? =
+      case Map.get(by_node, n) do
+        {pid, _ref} -> Process.alive?(pid)
+        nil -> false
+      end
+
+    cond do
+      already_in_flight? ->
+        :ok
+
+      map_size(by_node) >= max_connecting ->
+        # Prune any completed workers whose :DOWN has not yet been handled
+        {by_node, by_ref} = prune_dead_connecting(by_node, by_ref)
+
+        if map_size(by_node) < max_connecting do
+          spawn_connect(topology, connect, list_nodes, n, by_node, by_ref)
+        else
+          Process.put(@connecting_key, {by_node, by_ref})
+          :ok
+        end
+
+      true ->
+        spawn_connect(topology, connect, list_nodes, n, by_node, by_ref)
+    end
+  end
+
+  defp spawn_connect(topology, connect, list_nodes, n, by_node, by_ref) do
+    {pid, ref} =
+      :erlang.spawn_opt(
+        fn -> Cluster.Strategy.connect_nodes(topology, connect, list_nodes, [n]) end,
+        [:monitor]
+      )
+
+    Process.put(@connecting_key, {Map.put(by_node, n, {pid, ref}), Map.put(by_ref, ref, n)})
+    :ok
+  end
+
+  defp connecting_state do
+    Process.get(@connecting_key) || {%{}, %{}}
+  end
+
+  defp clear_connecting_ref(ref) do
+    {by_node, by_ref} = connecting_state()
+
+    case Map.pop(by_ref, ref) do
+      {nil, _} ->
+        :ok
+
+      {node, by_ref} ->
+        by_node =
+          case Map.get(by_node, node) do
+            {_pid, ^ref} -> Map.delete(by_node, node)
+            _ -> by_node
+          end
+
+        Process.put(@connecting_key, {by_node, by_ref})
+    end
+  end
+
+  defp prune_dead_connecting(by_node, by_ref) do
+    Enum.reduce(by_node, {%{}, by_ref}, fn {node, {pid, ref}}, {acc_node, acc_ref} ->
+      if Process.alive?(pid) do
+        {Map.put(acc_node, node, {pid, ref}), acc_ref}
+      else
+        {acc_node, Map.delete(acc_ref, ref)}
+      end
+    end)
+  end
+
+  defp heartbeat_interval(config) do
+    case Keyword.get(config || [], :heartbeat_interval, @default_heartbeat_interval) do
+      interval when is_integer(interval) and interval > 0 -> interval
+      _ -> @default_heartbeat_interval
+    end
+  end
+
+  defp cache_self_name(list_nodes) do
+    current = node()
+    name = Atom.to_string(current)
+
+    case Process.get(@self_node_key) do
+      {^current, _} ->
+        :ok
+
+      {_, _} ->
+        # Node distribution identity changed (e.g. Node.start/2 after init); refresh monitor
+        init_connected_tracking(list_nodes)
+
+      nil ->
+        :ok
+    end
+
+    Process.put(@self_node_key, {current, name})
+    name
+  end
+
+  defp self_name(list_nodes) do
+    current = node()
+
+    case Process.get(@self_node_key) do
+      {^current, name} -> name
+      _ -> cache_self_name(list_nodes)
+    end
   end
 
   # The payload comes from whoever can reach the socket, so it is matched against the one
@@ -229,7 +451,7 @@ defmodule Cluster.Strategy.Gossip do
   defp decode_heartbeat(<<131, 116, 1::32, rest::binary>>) do
     with {:ok, "node", rest} <- decode_atom_text(rest),
          {:ok, name, <<>>} <- decode_atom_text(rest),
-         true <- node_name?(name) do
+         true <- Cluster.Strategy.valid_node_name?(name) do
       {:ok, name}
     else
       _ -> :error
@@ -254,18 +476,6 @@ defmodule Cluster.Strategy.Gossip do
 
   defp decode_atom_text(_packet), do: :error
 
-  # Distribution only accepts names with exactly one "@" between a name and a host.
-  defp node_name?(name) do
-    with true <- String.valid?(name),
-         true <- String.length(name) <= @max_atom_characters,
-         [node_name, host] when node_name != "" and host != "" <-
-           :binary.split(name, "@", [:global]) do
-      true
-    else
-      _ -> false
-    end
-  end
-
   # Atoms are never collected, so only a bounded number of names this node has not seen
   # before are turned into atoms. Names that already exist cost nothing and always resolve.
   defp node_name_to_atom(%State{} = state, name) do
@@ -289,17 +499,32 @@ defmodule Cluster.Strategy.Gossip do
     {:ok, String.to_atom(name), %State{state | meta: put_elem(meta, 4, remaining)}}
   end
 
-  defp encrypt(_state, plaintext, password) do
-    iv = :crypto.strong_rand_bytes(16)
+  defp cache_key(password) do
     key = :crypto.hash(:sha256, password)
-    ciphertext = :crypto.crypto_one_time(:aes_256_cbc, key, iv, pkcs7_pad(plaintext), true)
+    Process.put({__MODULE__, :aes_key}, {password, key})
+    key
+  end
+
+  defp derive_key(password) do
+    case Process.get({__MODULE__, :aes_key}) do
+      {^password, key} -> key
+      _ -> cache_key(password)
+    end
+  end
+
+  defp encrypt(_state, plaintext_iodata, plaintext_size, password) do
+    iv = :crypto.strong_rand_bytes(16)
+    key = derive_key(password)
+    padding_size = 16 - rem(plaintext_size, 16)
+    pad = elem(@pkcs7_pads, padding_size - 1)
+    ciphertext = :crypto.crypto_one_time(:aes_256_cbc, key, iv, [plaintext_iodata, pad], true)
 
     {:ok, iv, ciphertext}
   end
 
   defp decrypt(_state, ciphertext, password, iv)
        when byte_size(ciphertext) > 0 and rem(byte_size(ciphertext), 16) == 0 do
-    key = :crypto.hash(:sha256, password)
+    key = derive_key(password)
     padded = :crypto.crypto_one_time(:aes_256_cbc, key, iv, ciphertext, false)
 
     case pkcs7_unpad(padded) do
@@ -311,35 +536,19 @@ defmodule Cluster.Strategy.Gossip do
   defp decrypt(_state, _ciphertext, _password, _iv), do: {:error, :decrypt}
 
   #
-  # Pads a message using the PKCS #7 cryptographic message syntax.
-  #
-  # from: https://github.com/izelnakri/aes256/blob/master/lib/aes256.ex
-  #
-  # See: https://tools.ietf.org/html/rfc2315
-  # See: `pkcs7_unpad/1`
-  defp pkcs7_pad(message) do
-    bytes_remaining = rem(byte_size(message), 16)
-    padding_size = 16 - bytes_remaining
-    message <> :binary.copy(<<padding_size>>, padding_size)
-  end
-
-  #
   # Unpads a message using the PKCS #7 cryptographic message syntax.
   #
-  # from: https://github.com/izelnakri/aes256/blob/master/lib/aes256.ex
-  #
   # See: https://tools.ietf.org/html/rfc2315
-  # See: `pkcs7_pad/1`
   defp pkcs7_unpad(<<>>), do: :error
 
   defp pkcs7_unpad(message) do
     padding_size = :binary.last(message)
-
     message_size = byte_size(message)
 
     if padding_size in 1..16 and padding_size <= message_size do
-      if binary_part(message, message_size, -padding_size) ===
-           :binary.copy(<<padding_size>>, padding_size) do
+      expected_pad = elem(@pkcs7_pads, padding_size - 1)
+
+      if binary_part(message, message_size, -padding_size) === expected_pad do
         {:ok, binary_part(message, 0, message_size - padding_size)}
       else
         :error

@@ -33,13 +33,16 @@ defmodule Cluster.Strategy.DNSPoll do
   """
 
   use GenServer
+  use Cluster.Strategy
   import Cluster.Logger
 
   alias Cluster.Strategy.State
   alias Cluster.Strategy
 
   @default_polling_interval 5_000
+  @timer_key {__MODULE__, :poll_timer}
 
+  @impl true
   def start_link(args), do: GenServer.start_link(__MODULE__, args)
 
   @impl true
@@ -47,9 +50,16 @@ defmodule Cluster.Strategy.DNSPoll do
     init([%State{state | :meta => MapSet.new()}])
   end
 
-  def init([%State{} = state]) do
-    {:ok, do_poll(state)}
+  def init([%State{config: config} = state]) do
+    if Keyword.get(config, :async_init, false) do
+      {:ok, state, {:continue, :poll}}
+    else
+      {:ok, do_poll(state)}
+    end
   end
+
+  @impl true
+  def handle_continue(:poll, state), do: {:noreply, do_poll(state)}
 
   @impl true
   def handle_info(:timeout, state), do: handle_info(:poll, state)
@@ -77,7 +87,7 @@ defmodule Cluster.Strategy.DNSPoll do
              topology,
              connect,
              list_nodes,
-             MapSet.to_list(new_nodelist)
+             new_nodelist
            ) do
         :ok ->
           new_nodelist
@@ -89,7 +99,8 @@ defmodule Cluster.Strategy.DNSPoll do
           end)
       end
 
-    Process.send_after(self(), :poll, polling_interval(state))
+    interval = Strategy.jittered_interval(polling_interval(state), state.config)
+    Strategy.reschedule_timer(@timer_key, :poll, interval)
 
     %{state | :meta => new_nodelist}
   end
@@ -105,13 +116,17 @@ defmodule Cluster.Strategy.DNSPoll do
        ) do
     removed = MapSet.difference(previous_nodes, new_nodelist)
 
-    case Strategy.disconnect_nodes(topology, disconnect, list_nodes, MapSet.to_list(removed)) do
-      :ok ->
-        new_nodelist
+    if MapSet.size(removed) == 0 do
+      new_nodelist
+    else
+      case Strategy.disconnect_nodes(topology, disconnect, list_nodes, removed) do
+        :ok ->
+          new_nodelist
 
-      {:error, bad_nodes} ->
-        # Retain failed removals so subsequent polls retry them.
-        Enum.reduce(bad_nodes, new_nodelist, fn {node, _}, acc -> MapSet.put(acc, node) end)
+        {:error, bad_nodes} ->
+          # Retain failed removals so subsequent polls retry them.
+          Enum.reduce(bad_nodes, new_nodelist, fn {node, _}, acc -> MapSet.put(acc, node) end)
+      end
     end
   end
 
@@ -127,7 +142,7 @@ defmodule Cluster.Strategy.DNSPoll do
       Keyword.get(config, :resolver, fn query ->
         query
         |> String.to_charlist()
-        |> lookup_all_ips
+        |> lookup_all_ips()
       end)
 
     resolve(query, node_basename, resolver, state)
@@ -138,13 +153,19 @@ defmodule Cluster.Strategy.DNSPoll do
   # filter out me
   defp resolve({:ok, query}, {:ok, node_basename}, resolver, %State{topology: topology})
        when is_binary(query) and is_binary(node_basename) and query != "" and node_basename != "" do
-    debug(topology, "polling dns for '#{query}'")
+    debug(topology, fn -> "polling dns for '#{query}'" end)
     me = node()
 
     query
     |> resolver.()
-    |> Enum.map(&format_node(&1, node_basename))
-    |> Enum.reject(fn n -> n == me end)
+    |> Enum.reduce([], fn ip, acc ->
+      case format_node(ip, node_basename) do
+        nil -> acc
+        ^me -> acc
+        node_atom -> [node_atom | acc]
+      end
+    end)
+    |> Enum.reverse()
   end
 
   defp resolve({:ok, invalid_query}, {:ok, invalid_basename}, _resolver, %State{
@@ -167,10 +188,42 @@ defmodule Cluster.Strategy.DNSPoll do
     []
   end
 
+  defp resolve(:error, _basename, _resolver, %State{topology: topology}) do
+    warn(
+      topology,
+      "dns polling strategy is selected, but :query param is missing"
+    )
+
+    []
+  end
+
+  defp resolve(_query, :error, _resolver, %State{topology: topology}) do
+    warn(
+      topology,
+      "dns polling strategy is selected, but :node_basename param is missing"
+    )
+
+    []
+  end
+
   def lookup_all_ips(q) do
     Enum.flat_map([:a, :aaaa], fn t -> :inet_res.lookup(q, :in, t) end)
   end
 
   # turn an ip into a node name atom, assuming that all other node names looks similar to our own name
-  defp format_node(ip, base_name), do: :"#{base_name}@#{:inet_parse.ntoa(ip)}"
+  defp format_node(ip, base_name) do
+    case :inet_parse.ntoa(ip) do
+      {:error, _} ->
+        nil
+
+      addr ->
+        name = "#{base_name}@#{addr}"
+
+        if Strategy.valid_node_name?(name) do
+          String.to_atom(name)
+        else
+          nil
+        end
+    end
+  end
 end

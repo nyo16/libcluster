@@ -46,6 +46,8 @@ defmodule Cluster.Strategy.Rancher do
 
   @default_polling_interval 5_000
   @rancher_metadata_base_url "http://rancher-metadata"
+  @http_options [timeout: 15_000, connect_timeout: 5_000, autoredirect: false]
+  @timer_key {__MODULE__, :poll_timer}
 
   def start_link(args), do: GenServer.start_link(__MODULE__, args)
 
@@ -54,8 +56,17 @@ defmodule Cluster.Strategy.Rancher do
     init([%State{state | :meta => MapSet.new()}])
   end
 
-  def init([%State{} = state]) do
-    {:ok, load(state)}
+  def init([%State{config: config} = state]) do
+    if Keyword.get(config, :async_init, false) do
+      {:ok, state, {:continue, :load}}
+    else
+      {:ok, load(state)}
+    end
+  end
+
+  @impl true
+  def handle_continue(:load, state) do
+    {:noreply, load(state)}
   end
 
   @impl true
@@ -76,27 +87,38 @@ defmodule Cluster.Strategy.Rancher do
            topology: topology,
            connect: connect,
            disconnect: disconnect,
-           list_nodes: list_nodes
+           list_nodes: list_nodes,
+           meta: meta
          } = state
        ) do
-    new_nodelist = MapSet.new(get_nodes(state))
-    removed = MapSet.difference(state.meta, new_nodelist)
-
     new_nodelist =
-      case Cluster.Strategy.disconnect_nodes(
-             topology,
-             disconnect,
-             list_nodes,
-             MapSet.to_list(removed)
-           ) do
-        :ok ->
-          new_nodelist
+      case get_nodes(state) do
+        {:ok, nodes} ->
+          new_nodelist = MapSet.new(nodes)
+          removed = MapSet.difference(meta, new_nodelist)
 
-        {:error, bad_nodes} ->
-          # Add back the nodes which should have been removed, but which couldn't be for some reason
-          Enum.reduce(bad_nodes, new_nodelist, fn {n, _}, acc ->
-            MapSet.put(acc, n)
-          end)
+          if MapSet.size(removed) == 0 do
+            new_nodelist
+          else
+            case Cluster.Strategy.disconnect_nodes(
+                   topology,
+                   disconnect,
+                   list_nodes,
+                   removed
+                 ) do
+              :ok ->
+                new_nodelist
+
+              {:error, bad_nodes} ->
+                # Add back the nodes which should have been removed, but which couldn't be for some reason
+                Enum.reduce(bad_nodes, new_nodelist, fn {n, _}, acc ->
+                  MapSet.put(acc, n)
+                end)
+            end
+          end
+
+        :error ->
+          meta
       end
 
     new_nodelist =
@@ -104,7 +126,7 @@ defmodule Cluster.Strategy.Rancher do
              topology,
              connect,
              list_nodes,
-             MapSet.to_list(new_nodelist)
+             new_nodelist
            ) do
         :ok ->
           new_nodelist
@@ -116,7 +138,8 @@ defmodule Cluster.Strategy.Rancher do
           end)
       end
 
-    Process.send_after(self(), :load, polling_interval(state))
+    interval = Cluster.Strategy.jittered_interval(polling_interval(state), state.config)
+    Cluster.Strategy.reschedule_timer(@timer_key, :load, interval)
 
     %{state | :meta => new_nodelist}
   end
@@ -125,9 +148,9 @@ defmodule Cluster.Strategy.Rancher do
     Keyword.get(config, :polling_interval, @default_polling_interval)
   end
 
-  @spec get_nodes(State.t()) :: [atom()]
+  @spec get_nodes(State.t()) :: {:ok, [atom()]} | :error
   defp get_nodes(%State{topology: topology, config: config}) do
-    case Keyword.fetch!(config, :node_basename) do
+    case Keyword.get(config, :node_basename) do
       app_name when is_binary(app_name) and app_name != "" ->
         endpoints_path = "latest/self/service"
         headers = [{~c"accept", ~c"application/json"}]
@@ -135,23 +158,35 @@ defmodule Cluster.Strategy.Rancher do
         case :httpc.request(
                :get,
                {~c"#{@rancher_metadata_base_url}/#{endpoints_path}", headers},
-               [],
-               []
+               @http_options,
+               body_format: :binary
              ) do
           {:ok, {{_version, 200, _status}, _headers, body}} ->
-            parse_response(app_name, Jason.decode!(body))
+            case Jason.decode(body) do
+              {:ok, decoded} ->
+                {:ok, parse_response(app_name, decoded)}
+
+              {:error, reason} ->
+                error(topology, fn ->
+                  "cannot decode Rancher Metadata API response: #{inspect(reason)}"
+                end)
+
+                :error
+            end
 
           {:ok, {{_version, code, status}, _headers, body}} ->
-            warn(
-              topology,
+            warn(topology, fn ->
               "cannot query Rancher Metadata API (#{code} #{status}): #{inspect(body)}"
-            )
+            end)
 
-            []
+            :error
 
           {:error, reason} ->
-            error(topology, "request to Rancher Metadata API failed!: #{inspect(reason)}")
-            []
+            error(topology, fn ->
+              "request to Rancher Metadata API failed!: #{inspect(reason)}"
+            end)
+
+            :error
         end
 
       app_name ->
@@ -160,17 +195,26 @@ defmodule Cluster.Strategy.Rancher do
           "rancher strategy is selected, but :node_basename is invalid, got: #{inspect(app_name)}"
         )
 
-        []
+        {:ok, []}
     end
   end
 
-  defp parse_response(app_name, resp) do
-    case resp do
-      %{"containers" => containers} ->
-        Enum.map(containers, fn %{"ips" => [ip | _]} -> :"#{app_name}@#{ip}" end)
+  defp parse_response(app_name, %{"containers" => containers}) when is_list(containers) do
+    Enum.reduce(containers, [], fn
+      %{"ips" => [ip | _]}, acc when is_binary(ip) and ip != "" ->
+        name = "#{app_name}@#{ip}"
 
-      _ ->
-        []
-    end
+        if Cluster.Strategy.valid_node_name?(name) do
+          [String.to_atom(name) | acc]
+        else
+          acc
+        end
+
+      _, acc ->
+        acc
+    end)
+    |> Enum.reverse()
   end
+
+  defp parse_response(_app_name, _resp), do: []
 end

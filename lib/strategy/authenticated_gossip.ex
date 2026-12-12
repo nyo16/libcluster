@@ -84,26 +84,53 @@ defmodule Cluster.Strategy.AuthenticatedGossip do
   @key_salt "libcluster authenticated gossip v1"
   @key_info <<"aes-256-gcm", 1>>
   @default_max_clock_skew 30_000
+  @default_heartbeat_interval 5_000
+  @default_max_connecting 100
+  @default_max_seen 10_000
   @skew_warning_interval 60_000
+  @timer_key {__MODULE__, :heartbeat_timer}
 
   def start_link(args) do
     GenServer.start_link(__MODULE__, args)
   end
 
   @impl true
-  def init([%State{config: config} = state]) do
+  def init([%State{config: config, list_nodes: list_nodes} = state]) do
     secret = secret!(config)
     max_clock_skew = max_clock_skew!(config)
+    active = socket_active!(config)
 
-    # The socket is read one datagram at a time, so datagrams arriving faster than they
+    heartbeat_interval =
+      positive_integer!(config, :heartbeat_interval, @default_heartbeat_interval)
+
+    max_connecting = positive_integer!(config, :max_connecting, @default_max_connecting)
+    max_seen = positive_integer!(config, :max_seen, @default_max_seen)
+
+    # The socket is read with bounded active mode, so datagrams arriving faster than they
     # are handled wait in, or overflow, the kernel buffer instead of this process's mailbox.
-    case Socket.open(config, :once) do
+    case Socket.open(config, active) do
       {:ok, socket, multicast_addr, port} ->
+        connected =
+          if list_nodes == {:erlang, :nodes, [:connected]} do
+            :net_kernel.monitor_nodes(true)
+            MapSet.new(:erlang.nodes(:connected))
+          else
+            nil
+          end
+
+        self_node = node()
+
         meta =
           refresh_key(%{
             socket: socket,
             addr: multicast_addr,
             port: port,
+            active: active,
+            heartbeat_interval: heartbeat_interval,
+            max_connecting: max_connecting,
+            max_seen: max_seen,
+            self_node: self_node,
+            self_name: Atom.to_string(self_node),
             key: secret && derive_key(secret),
             key_source: secret && :secret,
             max_clock_skew: max_clock_skew,
@@ -111,7 +138,12 @@ defmodule Cluster.Strategy.AuthenticatedGossip do
             seen: %{},
             # monitor of a running connection attempt => the node it connects to
             connecting: %{},
-            skew_warned_at: nil
+            # O(1) lookup of nodes with an in-flight connection attempt
+            connecting_nodes: MapSet.new(),
+            # Tracked via :net_kernel.monitor_nodes(true) when using default list_nodes
+            connected: connected,
+            skew_warned_at: nil,
+            limit_warned_at: nil
           })
 
         {:ok, %State{state | meta: meta}, {:continue, nil}}
@@ -131,13 +163,31 @@ defmodule Cluster.Strategy.AuthenticatedGossip do
   end
 
   defp max_clock_skew!(config) do
-    case Keyword.get(config, :max_clock_skew, @default_max_clock_skew) do
-      skew when is_integer(skew) and skew > 0 ->
-        skew
+    positive_integer!(config, :max_clock_skew, @default_max_clock_skew)
+  end
+
+  defp positive_integer!(config, key, default) do
+    case Keyword.get(config, key, default) do
+      value when is_integer(value) and value > 0 ->
+        value
 
       other ->
         raise ArgumentError,
-              "expected :max_clock_skew to be a positive integer, got: #{inspect(other)}"
+              "expected #{inspect(key)} to be a positive integer, got: #{inspect(other)}"
+    end
+  end
+
+  defp socket_active!(config) do
+    case Keyword.get(config, :socket_active, :once) do
+      :once ->
+        :once
+
+      active when is_integer(active) and active > 0 ->
+        active
+
+      other ->
+        raise ArgumentError,
+              "expected :socket_active to be :once or a positive integer, got: #{inspect(other)}"
     end
   end
 
@@ -148,20 +198,37 @@ defmodule Cluster.Strategy.AuthenticatedGossip do
   @impl true
   def handle_info(:heartbeat, %State{meta: meta} = state) do
     now = System.os_time(:millisecond)
-    meta = meta |> refresh_key() |> forget_expired(now)
+    meta = meta |> refresh_self_name() |> refresh_key() |> forget_expired(now)
     announce(meta, state.topology, now)
-    Process.send_after(self(), :heartbeat, :rand.uniform(5_000))
+
+    Cluster.Strategy.reschedule_timer(
+      @timer_key,
+      :heartbeat,
+      :rand.uniform(meta.heartbeat_interval)
+    )
+
     {:noreply, %State{state | meta: meta}}
   end
 
-  def handle_info({:udp, socket, _ip, _port, packet}, %State{meta: %{socket: socket}} = state) do
+  def handle_info(
+        {:udp, socket, _ip, _port, packet},
+        %State{meta: %{socket: socket, active: :once}} = state
+      ) do
     packet
     |> handle_packet(state)
     |> resume_socket()
   end
 
+  def handle_info({:udp, socket, _ip, _port, packet}, %State{meta: %{socket: socket}} = state) do
+    {:noreply, handle_packet(packet, state)}
+  end
+
+  def handle_info({:udp_passive, socket}, %State{meta: %{socket: socket}} = state) do
+    resume_socket(state)
+  end
+
   def handle_info({:udp_error, socket, reason}, %State{meta: %{socket: socket}} = state) do
-    warn(state.topology, "UDP receive error: #{inspect(reason)}")
+    warn(state.topology, fn -> "UDP receive error: #{inspect(reason)}" end)
     resume_socket(state)
   end
 
@@ -169,8 +236,34 @@ defmodule Cluster.Strategy.AuthenticatedGossip do
     resume_socket(state)
   end
 
+  def handle_info(
+        {:nodeup, node},
+        %State{meta: %{connected: %MapSet{} = connected} = meta} = state
+      ) do
+    {:noreply, %State{state | meta: %{meta | connected: MapSet.put(connected, node)}}}
+  end
+
+  def handle_info(
+        {:nodedown, node},
+        %State{meta: %{connected: %MapSet{} = connected} = meta} = state
+      ) do
+    {:noreply, %State{state | meta: %{meta | connected: MapSet.delete(connected, node)}}}
+  end
+
   def handle_info({:DOWN, ref, :process, _pid, _reason}, %State{meta: meta} = state) do
-    {:noreply, %State{state | meta: %{meta | connecting: Map.delete(meta.connecting, ref)}}}
+    case Map.pop(meta.connecting, ref) do
+      {nil, _} ->
+        {:noreply, state}
+
+      {node, connecting} ->
+        meta = %{
+          meta
+          | connecting: connecting,
+            connecting_nodes: MapSet.delete(meta.connecting_nodes, node)
+        }
+
+        {:noreply, %State{state | meta: meta}}
+    end
   end
 
   def handle_info(_message, state) do
@@ -183,14 +276,35 @@ defmodule Cluster.Strategy.AuthenticatedGossip do
     :ok
   end
 
-  defp resume_socket(%State{meta: %{socket: socket}} = state) do
-    case :inet.setopts(socket, active: :once) do
+  defp resume_socket(%State{meta: %{socket: socket, active: active}} = state) do
+    case :inet.setopts(socket, active: active) do
       :ok -> {:noreply, state}
       {:error, reason} -> {:stop, {:udp_rearm_failed, reason}, state}
     end
   end
 
-  ## Key
+  ## Key & identity
+
+  defp refresh_self_name(%{self_node: current} = meta) do
+    case node() do
+      ^current ->
+        meta
+
+      new_node ->
+        # Re-subscribe if distribution started/restarted after init/1.
+        connected =
+          case meta.connected do
+            %MapSet{} ->
+              :net_kernel.monitor_nodes(true)
+              MapSet.new(:erlang.nodes(:connected))
+
+            nil ->
+              nil
+          end
+
+        %{meta | self_node: new_node, self_name: Atom.to_string(new_node), connected: connected}
+    end
+  end
 
   defp refresh_key(%{key_source: :secret} = meta), do: meta
 
@@ -214,10 +328,20 @@ defmodule Cluster.Strategy.AuthenticatedGossip do
     debug(topology, "no secret or cookie available, not announcing")
   end
 
-  defp announce(%{key: key, socket: socket, addr: addr, port: port}, topology, now) do
+  defp announce(
+         %{key: key, socket: socket, addr: addr, port: port, self_name: self_name},
+         topology,
+         now
+       ) do
     debug(topology, "heartbeat")
-    _ = :gen_udp.send(socket, addr, port, seal(key, Atom.to_string(node()), now))
-    :ok
+
+    case :gen_udp.send(socket, addr, port, seal(key, self_name, now)) do
+      :ok ->
+        :ok
+
+      {:error, reason} ->
+        warn(topology, fn -> "UDP heartbeat send failed: #{inspect(reason)}" end)
+    end
   end
 
   defp seal(key, name, timestamp) do
@@ -257,13 +381,16 @@ defmodule Cluster.Strategy.AuthenticatedGossip do
   defp open(_key, _packet), do: :error
 
   defp handle_heartbeat(%State{meta: meta} = state, name, timestamp) do
-    skew = abs(System.os_time(:millisecond) - timestamp)
+    now = System.os_time(:millisecond)
+    skew = abs(now - timestamp)
+    meta = refresh_self_name(meta)
+    state = %State{state | meta: meta}
 
     cond do
-      not node_name?(name) ->
+      not Cluster.Strategy.valid_node_name?(name) ->
         state
 
-      name == Atom.to_string(node()) ->
+      name == meta.self_name ->
         state
 
       skew > meta.max_clock_skew ->
@@ -274,22 +401,39 @@ defmodule Cluster.Strategy.AuthenticatedGossip do
         state
 
       true ->
-        debug(state.topology, "received heartbeat from #{name}")
-        seen = Map.put(meta.seen, name, timestamp)
-        # Only a key holder can get a name this far, so it is safe to create the atom.
-        connect(%State{state | meta: %{meta | seen: seen}}, String.to_atom(name))
+        meta = maybe_evict_seen(meta, name, now)
+
+        if Map.has_key?(meta.seen, name) or map_size(meta.seen) < meta.max_seen do
+          debug(state.topology, fn -> "received heartbeat from #{name}" end)
+          seen = Map.put(meta.seen, name, timestamp)
+          # Only a key holder can get a name this far, so it is safe to create the atom.
+          connect(%State{state | meta: %{meta | seen: seen}}, String.to_atom(name))
+        else
+          warn_limit(%State{state | meta: meta}, :max_seen, meta.max_seen)
+        end
     end
   end
 
-  # Distribution only accepts names with exactly one "@" between a name and a host.
-  defp node_name?(name) do
-    with true <- String.valid?(name),
-         true <- String.length(name) <= @max_atom_characters,
-         [node_name, host] when node_name != "" and host != "" <-
-           :binary.split(name, "@", [:global]) do
-      true
+  defp maybe_evict_seen(%{seen: seen, max_seen: max_seen} = meta, name, now) do
+    if map_size(seen) >= max_seen and not Map.has_key?(seen, name) do
+      forget_expired(meta, now)
     else
-      _ -> false
+      meta
+    end
+  end
+
+  defp warn_limit(%State{meta: meta} = state, key, limit) do
+    monotonic = System.monotonic_time(:millisecond)
+    last = meta.limit_warned_at
+
+    if is_nil(last) or monotonic - last >= @skew_warning_interval do
+      warn(state.topology, fn ->
+        "#{key} (#{limit}) reached; ignoring additional heartbeat work until capacity frees up"
+      end)
+
+      %State{state | meta: %{meta | limit_warned_at: monotonic}}
+    else
+      state
     end
   end
 
@@ -298,12 +442,11 @@ defmodule Cluster.Strategy.AuthenticatedGossip do
     last = meta.skew_warned_at
 
     if is_nil(last) or monotonic - last >= @skew_warning_interval do
-      warn(
-        state.topology,
+      warn(state.topology, fn ->
         "ignoring authentic heartbeat from #{inspect(name)}: its timestamp is #{skew} ms " <>
           "from the local clock, more than max_clock_skew (#{meta.max_clock_skew} ms). " <>
           "Check clock synchronization; a replayed heartbeat also causes this"
-      )
+      end)
 
       %State{state | meta: %{meta | skew_warned_at: monotonic}}
     else
@@ -319,19 +462,42 @@ defmodule Cluster.Strategy.AuthenticatedGossip do
 
   # A connection attempt to an unreachable host can take seconds, so it runs outside the
   # receive loop. One attempt per node at a time keeps heartbeats from piling attempts up.
-  defp connect(%State{meta: meta} = state, node) do
-    if node in Map.values(meta.connecting) do
+  defp connect(%State{meta: %{connected: %MapSet{} = connected} = meta} = state, node) do
+    if MapSet.member?(connected, node) do
       state
     else
-      %State{topology: topology, connect: connect, list_nodes: list_nodes} = state
+      do_connect(state, meta, node)
+    end
+  end
 
-      {_pid, ref} =
-        :erlang.spawn_opt(
-          fn -> Cluster.Strategy.connect_nodes(topology, connect, list_nodes, [node]) end,
-          [:link, :monitor]
-        )
+  defp connect(%State{meta: meta} = state, node) do
+    do_connect(state, meta, node)
+  end
 
-      %State{state | meta: %{meta | connecting: Map.put(meta.connecting, ref, node)}}
+  defp do_connect(state, meta, node) do
+    cond do
+      MapSet.member?(meta.connecting_nodes, node) ->
+        state
+
+      map_size(meta.connecting) >= meta.max_connecting ->
+        warn_limit(state, :max_connecting, meta.max_connecting)
+
+      true ->
+        %State{topology: topology, connect: connect, list_nodes: list_nodes} = state
+
+        {_pid, ref} =
+          :erlang.spawn_opt(
+            fn -> Cluster.Strategy.connect_nodes(topology, connect, list_nodes, [node]) end,
+            [:monitor]
+          )
+
+        meta = %{
+          meta
+          | connecting: Map.put(meta.connecting, ref, node),
+            connecting_nodes: MapSet.put(meta.connecting_nodes, node)
+        }
+
+        %State{state | meta: meta}
     end
   end
 end
