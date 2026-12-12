@@ -24,6 +24,8 @@ defmodule Cluster.Strategy.Epmd do
 
   alias Cluster.Strategy.State
 
+  @timer_key {__MODULE__, :reconnect_timer}
+
   @impl true
   def start_link([%State{config: config} = state]) do
     case Keyword.get(config, :hosts, []) do
@@ -36,9 +38,21 @@ defmodule Cluster.Strategy.Epmd do
   end
 
   @impl true
-  def init([state]) do
+  def init([%State{config: config} = state]) do
+    if Keyword.get(config, :async_init, false) do
+      {:ok, state, {:continue, :connect}}
+    else
+      connect_hosts(state)
+      schedule_reconnect(state)
+      {:ok, state}
+    end
+  end
+
+  @impl true
+  def handle_continue(:connect, state) do
     connect_hosts(state)
-    {:ok, state, configured_timeout(state)}
+    schedule_reconnect(state)
+    {:noreply, state}
   end
 
   @impl true
@@ -48,7 +62,29 @@ defmodule Cluster.Strategy.Epmd do
 
   def handle_info(:connect, state) do
     connect_hosts(state)
-    {:noreply, state, configured_timeout(state)}
+    schedule_reconnect(state)
+    {:noreply, state}
+  end
+
+  def handle_info(_message, state) do
+    {:noreply, state}
+  end
+
+  defp schedule_reconnect(state) do
+    case configured_timeout(state) do
+      :infinity ->
+        :ok
+
+      timeout when is_integer(timeout) and timeout >= 0 ->
+        Cluster.Strategy.reschedule_timer(@timer_key, :connect, timeout)
+
+      other ->
+        Cluster.Logger.warn(state.topology, fn ->
+          "ignoring invalid :timeout option for Epmd strategy: #{inspect(other)}"
+        end)
+
+        :ok
+    end
   end
 
   @spec configured_timeout(State.t()) :: integer() | :infinity

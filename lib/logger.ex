@@ -8,21 +8,18 @@ defmodule Cluster.Logger do
         :ok
 
       _ ->
-        Logger.debug(log_message(t, msg))
+        Logger.debug(fn -> log_message(t, resolve_message(msg)) end)
     end
   end
 
-  def info(t, msg), do: Logger.info(log_message(t, msg))
+  def info(t, msg), do: Logger.info(fn -> log_message(t, resolve_message(msg)) end)
+  def warn(t, msg), do: Logger.warning(fn -> log_message(t, resolve_message(msg)) end)
+  def error(t, msg), do: Logger.error(fn -> log_message(t, resolve_message(msg)) end)
 
-  if Version.match?(System.version(), ">= 1.11.0") do
-    def warn(t, msg), do: Logger.warning(log_message(t, msg))
-  else
-    def warn(t, msg), do: Logger.warn(log_message(t, msg))
-  end
+  @compile {:inline, log_message: 2, resolve_message: 1}
+  defp resolve_message(fun) when is_function(fun, 0), do: fun.()
+  defp resolve_message(msg), do: msg
 
-  def error(t, msg), do: Logger.error(log_message(t, msg))
-
-  @compile {:inline, log_message: 2}
   defp log_message(t, msg) do
     "[libcluster:#{t}] #{msg}"
   end

@@ -42,6 +42,9 @@ defmodule Cluster.Strategy.ErlangHosts do
 
   alias Cluster.Strategy.State
 
+  @timer_key {__MODULE__, :reconnect_timer}
+  @epmd_lookup_concurrency 8
+
   def start_link([%State{topology: topology} = state]) do
     case :net_adm.host_file() do
       {:error, _} ->
@@ -55,9 +58,21 @@ defmodule Cluster.Strategy.ErlangHosts do
   end
 
   @impl true
-  def init([state]) do
+  def init([%State{config: config} = state]) do
+    if Keyword.get(config, :async_init, false) do
+      {:ok, state, {:continue, :connect}}
+    else
+      new_state = connect_hosts(state)
+      schedule_reconnect(new_state)
+      {:ok, new_state}
+    end
+  end
+
+  @impl true
+  def handle_continue(:connect, state) do
     new_state = connect_hosts(state)
-    {:ok, new_state, configured_timeout(new_state)}
+    schedule_reconnect(new_state)
+    {:noreply, new_state}
   end
 
   @impl true
@@ -67,7 +82,29 @@ defmodule Cluster.Strategy.ErlangHosts do
 
   def handle_info(:connect, state) do
     new_state = connect_hosts(state)
-    {:noreply, new_state, configured_timeout(new_state)}
+    schedule_reconnect(new_state)
+    {:noreply, new_state}
+  end
+
+  def handle_info(_message, state) do
+    {:noreply, state}
+  end
+
+  defp schedule_reconnect(state) do
+    case configured_timeout(state) do
+      :infinity ->
+        :ok
+
+      timeout when is_integer(timeout) and timeout >= 0 ->
+        Cluster.Strategy.reschedule_timer(@timer_key, :connect, timeout)
+
+      other ->
+        Cluster.Logger.warn(state.topology, fn ->
+          "ignoring invalid :timeout option for ErlangHosts strategy: #{inspect(other)}"
+        end)
+
+        :ok
+    end
   end
 
   defp configured_timeout(%State{config: config}) do
@@ -75,22 +112,35 @@ defmodule Cluster.Strategy.ErlangHosts do
   end
 
   defp connect_hosts(%State{meta: hosts_file} = state) do
+    self_node = node()
+
     nodes =
       hosts_file
-      |> Enum.map(&{:net_adm.names(&1), &1})
-      |> gather_node_names([])
-      |> List.delete(node())
+      |> Task.async_stream(
+        fn host -> {:net_adm.names(host), host} end,
+        max_concurrency: @epmd_lookup_concurrency,
+        ordered: false,
+        timeout: 10_000,
+        on_timeout: :kill_task
+      )
+      |> Enum.reduce([], fn
+        {:ok, {{:ok, names}, host}}, acc ->
+          Enum.reduce(names, acc, fn {name, _}, inner_acc ->
+            full_name = "#{name}@#{host}"
+
+            if Cluster.Strategy.valid_node_name?(full_name) do
+              node_atom = String.to_atom(full_name)
+              if node_atom == self_node, do: inner_acc, else: [node_atom | inner_acc]
+            else
+              inner_acc
+            end
+          end)
+
+        _, acc ->
+          acc
+      end)
 
     Cluster.Strategy.connect_nodes(state.topology, state.connect, state.list_nodes, nodes)
     state
   end
-
-  defp gather_node_names([], acc), do: acc
-
-  defp gather_node_names([{{:ok, names}, host} | rest], acc) do
-    names = Enum.map(names, fn {name, _} -> String.to_atom("#{name}@#{host}") end)
-    gather_node_names(rest, names ++ acc)
-  end
-
-  defp gather_node_names([_ | rest], acc), do: gather_node_names(rest, acc)
 end

@@ -375,6 +375,8 @@ defmodule Cluster.Strategy.Kubernetes do
   alias Cluster.Strategy.Kubernetes.EndpointSlice
   alias Cluster.Strategy.Kubernetes.TLS
 
+  @timer_key {__MODULE__, :poll_timer}
+
   def start_link(args), do: GenServer.start_link(__MODULE__, args)
 
   @impl true
@@ -382,8 +384,17 @@ defmodule Cluster.Strategy.Kubernetes do
     init([%State{state | :meta => MapSet.new()}])
   end
 
-  def init([%State{} = state]) do
-    {:ok, load(state)}
+  def init([%State{config: config} = state]) do
+    if Keyword.get(config, :async_init, false) do
+      {:ok, state, {:continue, :load}}
+    else
+      {:ok, load(state)}
+    end
+  end
+
+  @impl true
+  def handle_continue(:load, state) do
+    {:noreply, load(state)}
   end
 
   @impl true
@@ -399,45 +410,57 @@ defmodule Cluster.Strategy.Kubernetes do
     {:noreply, state}
   end
 
-  defp load(%State{topology: topology} = state) do
-    new_nodelist = MapSet.new(get_nodes(state))
-    removed = MapSet.difference(state.meta, new_nodelist)
-
+  defp load(%State{topology: topology, meta: previous_nodes} = state) do
     new_nodelist =
-      case Cluster.Strategy.disconnect_nodes(
-             topology,
-             state.disconnect,
-             state.list_nodes,
-             MapSet.to_list(removed)
-           ) do
-        :ok ->
-          new_nodelist
+      case get_nodes(state) do
+        {:ok, nodes} ->
+          discovered = MapSet.new(nodes)
+          removed = MapSet.difference(previous_nodes, discovered)
 
-        {:error, bad_nodes} ->
-          # Add back the nodes which should have been removed, but which couldn't be for some reason
-          Enum.reduce(bad_nodes, new_nodelist, fn {n, _}, acc ->
-            MapSet.put(acc, n)
-          end)
+          discovered =
+            if MapSet.size(removed) == 0 do
+              discovered
+            else
+              case Cluster.Strategy.disconnect_nodes(
+                     topology,
+                     state.disconnect,
+                     state.list_nodes,
+                     removed
+                   ) do
+                :ok ->
+                  discovered
+
+                {:error, bad_nodes} ->
+                  # Add back the nodes which should have been removed, but which couldn't be for some reason
+                  Enum.reduce(bad_nodes, discovered, fn {n, _}, acc ->
+                    MapSet.put(acc, n)
+                  end)
+              end
+            end
+
+          case Cluster.Strategy.connect_nodes(
+                 topology,
+                 state.connect,
+                 state.list_nodes,
+                 discovered
+               ) do
+            :ok ->
+              discovered
+
+            {:error, bad_nodes} ->
+              # Remove the nodes which should have been added, but couldn't be for some reason
+              Enum.reduce(bad_nodes, discovered, fn {n, _}, acc ->
+                MapSet.delete(acc, n)
+              end)
+          end
+
+        :error ->
+          # Preserve previous membership without mutating it on discovery failure.
+          previous_nodes
       end
 
-    new_nodelist =
-      case Cluster.Strategy.connect_nodes(
-             topology,
-             state.connect,
-             state.list_nodes,
-             MapSet.to_list(new_nodelist)
-           ) do
-        :ok ->
-          new_nodelist
-
-        {:error, bad_nodes} ->
-          # Remove the nodes which should have been added, but couldn't be for some reason
-          Enum.reduce(bad_nodes, new_nodelist, fn {n, _}, acc ->
-            MapSet.delete(acc, n)
-          end)
-      end
-
-    Process.send_after(self(), :load, polling_interval(state))
+    interval = Cluster.Strategy.jittered_interval(polling_interval(state), state.config)
+    Cluster.Strategy.reschedule_timer(@timer_key, :load, interval)
 
     %State{state | meta: new_nodelist}
   end
@@ -446,35 +469,48 @@ defmodule Cluster.Strategy.Kubernetes do
     Keyword.get(config, :polling_interval, @default_polling_interval)
   end
 
-  @spec get_token(String.t()) :: String.t()
+  @spec get_token(String.t()) :: {:ok, String.t()} | {:error, term()}
   defp get_token(service_account_path) do
     path = Path.join(service_account_path, "token")
 
-    case File.exists?(path) do
-      true -> path |> File.read!() |> String.trim()
-      false -> ""
+    case File.read(path) do
+      {:ok, content} -> {:ok, String.trim(content)}
+      {:error, :enoent} -> {:ok, ""}
+      {:error, reason} -> {:error, {:token_read_failed, reason}}
     end
   end
 
-  @spec get_namespace(String.t(), String.t()) :: String.t()
+  @spec get_namespace(String.t(), String.t() | nil) :: String.t()
   if Mix.env() == :test do
     defp get_namespace(_service_account_path, nil), do: "__libcluster_test"
   else
-    defp get_namespace(service_account_path, nil) do
-      path = Path.join(service_account_path, "namespace")
+    @namespace_cache_key {__MODULE__, :namespace}
 
-      if File.exists?(path) do
-        path |> File.read!() |> String.trim()
-      else
-        ""
+    defp get_namespace(service_account_path, nil) do
+      case Process.get(@namespace_cache_key) do
+        {^service_account_path, ns} ->
+          ns
+
+        _ ->
+          path = Path.join(service_account_path, "namespace")
+
+          case File.read(path) do
+            {:ok, content} ->
+              ns = String.trim(content)
+              Process.put(@namespace_cache_key, {service_account_path, ns})
+              ns
+
+            {:error, _} ->
+              ""
+          end
       end
     end
   end
 
   defp get_namespace(_, namespace), do: namespace
 
-  @spec get_nodes(State.t()) :: [atom()]
-  defp get_nodes(%State{topology: topology, config: config, meta: meta} = state) do
+  @spec get_nodes(State.t()) :: {:ok, [atom()]} | :error
+  defp get_nodes(%State{topology: topology, config: config} = state) do
     service_account_path =
       Keyword.get(config, :kubernetes_service_account_path, @service_account_path)
 
@@ -482,19 +518,7 @@ defmodule Cluster.Strategy.Kubernetes do
     master_name = Keyword.get(config, :kubernetes_master, @kubernetes_master)
     cluster_domain = System.get_env("CLUSTER_DOMAIN", "#{cluster_name}.local")
 
-    master =
-      cond do
-        String.ends_with?(master_name, cluster_domain) ->
-          master_name
-
-        String.ends_with?(master_name, ".") ->
-          # The dot at the end is used to determine that the name is "final"
-          master_name
-
-        :else ->
-          master_name <> "." <> cluster_domain
-      end
-
+    master = resolve_master(master_name, cluster_domain)
     url = "https://#{master}"
     peer_file = Keyword.get(config, :kubernetes_trusted_peer_cert_file)
 
@@ -503,85 +527,79 @@ defmodule Cluster.Strategy.Kubernetes do
         get_nodes(state, service_account_path, url, http_options, request_options)
 
       {:error, reason} ->
-        error(topology, "cannot configure kubernetes TLS trust: #{inspect(reason)}")
-        meta
+        error(topology, fn -> "cannot configure kubernetes TLS trust: #{inspect(reason)}" end)
+        :error
+    end
+  end
+
+  defp resolve_master(master_name, cluster_domain) do
+    case :inet.parse_address(String.to_charlist(master_name)) do
+      {:ok, {_, _, _, _}} ->
+        master_name
+
+      {:ok, {_, _, _, _, _, _, _, _}} ->
+        "[#{master_name}]"
+
+      {:error, _} ->
+        cond do
+          cluster_domain == "" ->
+            master_name
+
+          String.ends_with?(master_name, cluster_domain) ->
+            master_name
+
+          String.ends_with?(master_name, ".") ->
+            # The dot at the end is used to determine that the name is "final"
+            master_name
+
+          String.contains?(master_name, ":") ->
+            # Explicit host:port or bracketed IPv6 literal should not have cluster_domain appended
+            master_name
+
+          :else ->
+            master_name <> "." <> cluster_domain
+        end
     end
   end
 
   defp get_nodes(
-         %State{topology: topology, config: config, meta: meta},
+         %State{topology: topology, config: config},
          service_account_path,
          base_url,
          http_options,
          request_options
        ) do
-    token = get_token(service_account_path)
     namespace = get_namespace(service_account_path, Keyword.get(config, :kubernetes_namespace))
-    app_name = Keyword.fetch!(config, :kubernetes_node_basename)
-    selector = Keyword.fetch!(config, :kubernetes_selector)
+    app_name = Keyword.get(config, :kubernetes_node_basename)
+    selector = Keyword.get(config, :kubernetes_selector)
     ip_lookup_mode = Keyword.get(config, :kubernetes_ip_lookup_mode, :endpoints)
     use_cache = Keyword.get(config, :kubernetes_use_cached_resources, false)
     resource_version = if use_cache, do: 0, else: nil
 
     cond do
-      app_name != nil and selector != nil ->
-        query_params =
-          []
-          |> apply_param(:labelSelector, selector)
-          |> apply_param(:resourceVersion, resource_version)
+      app_name != nil and selector != nil and
+          ip_lookup_mode in [:endpoints, :pods, :endpoint_slices] ->
+        case get_token(service_account_path) do
+          {:ok, token} ->
+            fetch_nodes(
+              topology,
+              config,
+              base_url,
+              http_options,
+              request_options,
+              token,
+              namespace,
+              selector,
+              ip_lookup_mode,
+              resource_version
+            )
 
-        path =
-          case ip_lookup_mode do
-            :endpoints ->
-              "api/v1/namespaces/#{namespace}/endpoints"
+          {:error, reason} ->
+            error(topology, fn ->
+              "cannot read kubernetes service account token: #{inspect(reason)}"
+            end)
 
-            :pods ->
-              "api/v1/namespaces/#{namespace}/pods"
-
-            :endpoint_slices ->
-              "apis/discovery.k8s.io/v1/namespaces/#{namespace}/endpointslices"
-          end
-
-        headers = [{~c"authorization", ~c"Bearer #{token}"}]
-        url = "#{base_url}/#{path}"
-
-        if ip_lookup_mode == :endpoint_slices do
-          case EndpointSlice.list(
-                 url,
-                 headers,
-                 http_options,
-                 request_options,
-                 query_params,
-                 namespace
-               ) do
-            {:ok, nodes} ->
-              format_nodes(nodes, config)
-
-            {:error, reason} ->
-              error(topology, "cannot list kubernetes EndpointSlices: #{inspect(reason)}")
-              meta
-          end
-        else
-          query = URI.encode_query(query_params, :rfc3986)
-
-          case :httpc.request(:get, {~c"#{url}?#{query}", headers}, http_options, request_options) do
-            {:ok, {{_version, 200, _status}, _headers, body}} ->
-              parse_response(ip_lookup_mode, Jason.decode!(body), namespace)
-              |> format_nodes(config)
-
-            {:ok, {{_version, 403, _status}, _headers, body}} ->
-              %{"message" => msg} = Jason.decode!(body)
-              warn(topology, "cannot query kubernetes (unauthorized): #{msg}")
-              []
-
-            {:ok, {{_version, code, status}, _headers, body}} ->
-              warn(topology, "cannot query kubernetes (#{code} #{status}): #{inspect(body)}")
-              meta
-
-            {:error, reason} ->
-              error(topology, "request to kubernetes failed!: #{inspect(reason)}")
-              meta
-          end
+            :error
         end
 
       app_name == nil ->
@@ -590,7 +608,7 @@ defmodule Cluster.Strategy.Kubernetes do
           "kubernetes strategy is selected, but :kubernetes_node_basename is not configured!"
         )
 
-        []
+        {:ok, []}
 
       selector == nil ->
         warn(
@@ -598,11 +616,135 @@ defmodule Cluster.Strategy.Kubernetes do
           "kubernetes strategy is selected, but :kubernetes_selector is not configured!"
         )
 
-        []
+        {:ok, []}
+
+      ip_lookup_mode not in [:endpoints, :pods, :endpoint_slices] ->
+        warn(
+          topology,
+          "kubernetes strategy is selected, but :kubernetes_ip_lookup_mode is invalid: #{inspect(ip_lookup_mode)}"
+        )
+
+        :error
 
       :else ->
         warn(topology, "kubernetes strategy is selected, but is not configured!")
-        []
+        {:ok, []}
+    end
+  end
+
+  defp fetch_nodes(
+         topology,
+         config,
+         base_url,
+         http_options,
+         request_options,
+         token,
+         namespace,
+         selector,
+         ip_lookup_mode,
+         resource_version
+       ) do
+    query_params =
+      []
+      |> apply_param(:labelSelector, selector)
+      |> apply_param(:resourceVersion, resource_version)
+
+    path =
+      case ip_lookup_mode do
+        :endpoints ->
+          "api/v1/namespaces/#{namespace}/endpoints"
+
+        :pods ->
+          "api/v1/namespaces/#{namespace}/pods"
+
+        :endpoint_slices ->
+          "apis/discovery.k8s.io/v1/namespaces/#{namespace}/endpointslices"
+      end
+
+    headers = [
+      {~c"authorization", ~c"Bearer #{token}"},
+      {~c"accept-encoding", ~c"gzip"}
+    ]
+
+    url = "#{base_url}/#{path}"
+
+    if ip_lookup_mode == :endpoint_slices do
+      case EndpointSlice.list(
+             url,
+             headers,
+             http_options,
+             request_options,
+             query_params,
+             namespace
+           ) do
+        {:ok, nodes} ->
+          {:ok, format_nodes(nodes, config)}
+
+        {:error, reason} ->
+          error(topology, fn -> "cannot list kubernetes EndpointSlices: #{inspect(reason)}" end)
+          :error
+      end
+    else
+      query = URI.encode_query(query_params, :rfc3986)
+
+      case :httpc.request(:get, {~c"#{url}?#{query}", headers}, http_options, request_options) do
+        {:ok, {{_version, 200, _status}, resp_headers, body}} ->
+          with {:ok, raw_body} <- maybe_gunzip(resp_headers, body),
+               {:ok, decoded} <- Jason.decode(raw_body) do
+            {:ok,
+             parse_response(ip_lookup_mode, decoded, namespace)
+             |> format_nodes(config)}
+          else
+            {:error, reason} ->
+              error(topology, fn ->
+                "cannot decode kubernetes response: #{inspect(reason)}"
+              end)
+
+              :error
+          end
+
+        {:ok, {{_version, 403, _status}, resp_headers, body}} ->
+          msg = extract_error_message(resp_headers, body)
+          warn(topology, fn -> "cannot query kubernetes (unauthorized): #{msg}" end)
+          :error
+
+        {:ok, {{_version, code, status}, _headers, body}} ->
+          warn(topology, fn -> "cannot query kubernetes (#{code} #{status}): #{inspect(body)}" end)
+
+          :error
+
+        {:error, reason} ->
+          error(topology, fn -> "request to kubernetes failed!: #{inspect(reason)}" end)
+          :error
+      end
+    end
+  end
+
+  @doc false
+  def maybe_gunzip(headers, body) do
+    gzip? =
+      Enum.any?(headers, fn {k, v} ->
+        :string.lowercase(k) == ~c"content-encoding" and
+          :string.find(:string.lowercase(v), ~c"gzip") != :nomatch
+      end)
+
+    if gzip? do
+      try do
+        {:ok, :zlib.gunzip(body)}
+      rescue
+        _ -> {:error, :invalid_gzip_body}
+      end
+    else
+      {:ok, body}
+    end
+  end
+
+  defp extract_error_message(resp_headers, body) do
+    with {:ok, raw_body} <- maybe_gunzip(resp_headers, body),
+         {:ok, %{"message" => msg}} when is_binary(msg) <- Jason.decode(raw_body) do
+      msg
+    else
+      _ -> inspect(body)
     end
   end
 
@@ -615,26 +757,27 @@ defmodule Cluster.Strategy.Kubernetes do
   defp parse_response(:endpoints, resp, namespace) do
     case resp do
       %{"items" => items} when is_list(items) ->
-        Enum.reduce(items, [], fn
-          %{"subsets" => subsets} = endpoint, acc when is_list(subsets) ->
+        Enum.flat_map(items, fn
+          %{"subsets" => subsets} = endpoint when is_list(subsets) ->
             endpoint_namespace = get_in(endpoint, ["metadata", "namespace"]) || namespace
 
-            addrs =
-              Enum.flat_map(subsets, fn
-                %{"addresses" => addresses} when is_list(addresses) ->
-                  Enum.map(addresses, fn %{"ip" => ip} = address ->
-                    namespace = get_in(address, ["targetRef", "namespace"]) || endpoint_namespace
-                    %{ip: ip, namespace: namespace, hostname: address["hostname"]}
-                  end)
+            Enum.flat_map(subsets, fn
+              %{"addresses" => addresses} when is_list(addresses) ->
+                Enum.flat_map(addresses, fn
+                  %{"ip" => ip} = address when is_binary(ip) and ip != "" ->
+                    ns = get_in(address, ["targetRef", "namespace"]) || endpoint_namespace
+                    [%{ip: ip, namespace: ns, hostname: address["hostname"]}]
 
-                _ ->
-                  []
-              end)
+                  _ ->
+                    []
+                end)
 
-            acc ++ addrs
+              _ ->
+                []
+            end)
 
-          _, acc ->
-            acc
+          _ ->
+            []
         end)
 
       _ ->
@@ -657,7 +800,7 @@ defmodule Cluster.Strategy.Kubernetes do
             "metadata" => %{"namespace" => ns},
             "spec" => pod_spec
           }
-          when is_binary(ip) and ip != "" ->
+          when is_binary(ip) and ip != "" and is_map(pod_spec) ->
             [%{ip: ip, namespace: ns, hostname: pod_spec["hostname"]}]
 
           _ ->
@@ -675,30 +818,53 @@ defmodule Cluster.Strategy.Kubernetes do
     cluster_name = Keyword.get(config, :kubernetes_cluster_name, "cluster")
     service_name = Keyword.get(config, :kubernetes_service_name)
 
-    nodes
-    |> Enum.map(&format_node(mode, &1, app_name, cluster_name, service_name))
-    |> Enum.reject(&is_nil/1)
+    cluster_domain =
+      case System.get_env("CLUSTER_DOMAIN") do
+        domain when is_binary(domain) and domain != "" -> String.trim_trailing(domain, ".")
+        _ -> "#{cluster_name}.local"
+      end
+
+    Enum.reduce(nodes, [], fn node_info, acc ->
+      case format_node(mode, node_info, app_name, cluster_domain, service_name) do
+        nil -> acc
+        node_atom -> [node_atom | acc]
+      end
+    end)
+    |> Enum.reverse()
   end
 
-  defp format_node(:ip, %{ip: ip}, app_name, _cluster_name, _service_name),
-    do: :"#{app_name}@#{ip}"
+  defp format_node(:ip, %{ip: ip}, app_name, _cluster_domain, _service_name) do
+    to_valid_node_atom("#{app_name}@#{ip}")
+  end
 
   defp format_node(
          :hostname,
          %{hostname: hostname, namespace: namespace},
          app_name,
-         cluster_name,
+         cluster_domain,
          service_name
        )
        when is_binary(hostname) and hostname != "" and is_binary(service_name) and
               service_name != "" do
-    :"#{app_name}@#{hostname}.#{service_name}.#{namespace}.svc.#{cluster_name}.local"
+    to_valid_node_atom(
+      "#{app_name}@#{hostname}.#{service_name}.#{namespace}.svc.#{cluster_domain}"
+    )
   end
 
-  defp format_node(:hostname, _node_info, _app_name, _cluster_name, _service_name), do: nil
+  defp format_node(:hostname, _node_info, _app_name, _cluster_domain, _service_name), do: nil
 
-  defp format_node(:dns, %{ip: ip, namespace: namespace}, app_name, cluster_name, _service_name) do
+  defp format_node(:dns, %{ip: ip, namespace: namespace}, app_name, cluster_domain, _service_name) do
     ip = String.replace(ip, [".", ":"], "-")
-    :"#{app_name}@#{ip}.#{namespace}.pod.#{cluster_name}.local"
+    to_valid_node_atom("#{app_name}@#{ip}.#{namespace}.pod.#{cluster_domain}")
+  end
+
+  defp format_node(_mode, _node_info, _app_name, _cluster_domain, _service_name), do: nil
+
+  defp to_valid_node_atom(name) do
+    if Cluster.Strategy.valid_node_name?(name) do
+      String.to_atom(name)
+    else
+      nil
+    end
   end
 end

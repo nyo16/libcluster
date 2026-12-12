@@ -22,22 +22,41 @@ defmodule Cluster.Strategy.LocalEpmd do
   alias Cluster.Strategy.State
 
   def start_link([%State{} = state]) do
-    nodes = discover_nodes()
+    case discover_nodes() do
+      {:ok, nodes} ->
+        Cluster.Strategy.connect_nodes(state.topology, state.connect, state.list_nodes, nodes)
 
-    Cluster.Strategy.connect_nodes(state.topology, state.connect, state.list_nodes, nodes)
+      {:error, reason} ->
+        Cluster.Logger.warn(state.topology, fn ->
+          "unable to discover local epmd nodes: #{inspect(reason)}"
+        end)
+    end
+
     :ignore
   end
 
   defp discover_nodes do
-    suffix = get_host_suffix(Node.self())
+    with {:ok, suffix} <- get_host_suffix(Node.self()),
+         {:ok, names} <- :erl_epmd.names() do
+      nodes =
+        Enum.reduce(names, [], fn {n, _}, acc ->
+          full_name = IO.iodata_to_binary([n, suffix])
 
-    {:ok, names} = :erl_epmd.names()
-    for {n, _} <- names, do: List.to_atom(n ++ suffix)
+          if Cluster.Strategy.valid_node_name?(full_name) do
+            [String.to_atom(full_name) | acc]
+          else
+            acc
+          end
+        end)
+
+      {:ok, Enum.reverse(nodes)}
+    end
   end
 
   defp get_host_suffix(self) do
-    self = Atom.to_charlist(self)
-    [_, suffix] = :string.split(self, ~c"@")
-    ~c"@" ++ suffix
+    case :string.split(Atom.to_charlist(self), ~c"@") do
+      [_, suffix] when suffix != [] -> {:ok, ~c"@" ++ suffix}
+      _ -> {:error, :not_distributed}
+    end
   end
 end

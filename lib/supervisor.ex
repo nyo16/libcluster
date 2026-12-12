@@ -63,10 +63,14 @@ defmodule Cluster.Supervisor do
       strategy = Keyword.fetch!(spec, :strategy)
       state = build_initial_state([{:topology, topology} | spec])
 
-      %{
-        id: state.topology,
-        start: {strategy, :start_link, [[state]]}
-      }
+      if Code.ensure_loaded?(strategy) and function_exported?(strategy, :child_spec, 1) do
+        strategy.child_spec([state]) |> Map.put(:id, state.topology)
+      else
+        %{
+          id: state.topology,
+          start: {strategy, :start_link, [[state]]}
+        }
+      end
     end
   end
 

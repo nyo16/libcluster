@@ -15,23 +15,24 @@ defmodule Cluster.Strategy.Kubernetes.TLS do
     Record.extract(:OTPTBSCertificate, from_lib: "public_key/include/OTP-PUB-KEY.hrl")
   )
 
+  @pin_cache_key {__MODULE__, :decoded_pins}
+
   def options(service_account_path, nil, _url) do
     ca = Path.join(service_account_path, "ca.crt")
-    {:ok, [ssl: [verify: :verify_peer, cacertfile: String.to_charlist(ca)], timeout: 15_000], []}
+
+    {:ok,
+     [
+       ssl: [verify: :verify_peer, cacertfile: String.to_charlist(ca)],
+       timeout: 15_000,
+       connect_timeout: 5_000,
+       autoredirect: false
+     ], [body_format: :binary]}
   end
 
   def options(_service_account_path, peer_file, url) when is_binary(peer_file) do
     with {:ok, pem} <- File.read(peer_file),
-         {:ok, pins} <- decode_pins(pem) do
-      host = url |> URI.parse() |> Map.fetch!(:host) |> String.trim_trailing(".")
-      host = String.to_charlist(host)
-
-      reference_id =
-        case :inet.parse_address(host) do
-          {:ok, ip} -> {:ip, ip}
-          {:error, _} -> {:dns_id, host}
-        end
-
+         {:ok, pins} <- decode_pins_cached(peer_file, pem),
+         {:ok, reference_id} <- parse_reference_id(url) do
       ssl_options = [
         verify: :verify_peer,
         cacerts: [],
@@ -41,14 +42,55 @@ defmodule Cluster.Strategy.Kubernetes.TLS do
 
       # Nonempty per-request socket_opts force a fresh connection in httpc, including
       # when a different caller has already pooled a connection to the same server.
-      request_options = [socket_opts: [reuse_sessions: false]]
-      {:ok, [ssl: ssl_options, timeout: 15_000, autoredirect: false], request_options}
+      request_options = [body_format: :binary, socket_opts: [reuse_sessions: false]]
+
+      {:ok, [ssl: ssl_options, timeout: 15_000, connect_timeout: 5_000, autoredirect: false],
+       request_options}
     else
+      {:error, :invalid_url} -> {:error, :invalid_url}
       {:error, reason} -> {:error, {:peer_cert_file, reason}}
     end
   end
 
   def options(_, _, _), do: {:error, :invalid_peer_cert_file_setting}
+
+  defp parse_reference_id(url) do
+    case URI.parse(url) do
+      %URI{host: host} when is_binary(host) and host != "" ->
+        host = host |> String.trim_trailing(".") |> String.to_charlist()
+
+        reference_id =
+          case :inet.parse_address(host) do
+            {:ok, ip} -> {:ip, ip}
+            {:error, _} -> {:dns_id, host}
+          end
+
+        {:ok, reference_id}
+
+      _ ->
+        {:error, :invalid_url}
+    end
+  end
+
+  # Cache decoded X.509 certificates keyed by {peer_file, raw PEM bytes} so unchanged
+  # files skip PEM/ASN.1 decoding on every poll while any rotation is detected immediately.
+  defp decode_pins_cached(peer_file, pem) do
+    case Process.get(@pin_cache_key) do
+      {^peer_file, ^pem, pins} ->
+        {:ok, pins}
+
+      _ ->
+        case decode_pins(pem) do
+          {:ok, pins} ->
+            Process.put(@pin_cache_key, {peer_file, pem, pins})
+            {:ok, pins}
+
+          error ->
+            Process.delete(@pin_cache_key)
+            error
+        end
+    end
+  end
 
   defp decode_pins(pem) do
     case :public_key.pem_decode(pem) do
